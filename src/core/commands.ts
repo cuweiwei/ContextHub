@@ -64,6 +64,7 @@ import {
   stableRadarJson,
   type RadarInsightItem,
 } from './radar-publications.js';
+import { createRadarPublicationsRepo, type RadarPublicationRow } from './radar-publications-repo.js';
 
 /**
  * The domain-command layer. EVERY mutation — REST or MCP — flows through
@@ -145,6 +146,7 @@ function contextRetrievalQueries(intent: string, related: string[] = []): string
 
 export function createCommands(deps: CommandDeps) {
   const { db, itemsRepo, clientsRepo, policiesRepo, auditRepo } = deps;
+  const radarPublicationsRepo = createRadarPublicationsRepo(db);
   const enableQueryProfiles = deps.enableQueryProfiles ?? false;
 
   const idemSelect = db.prepare(
@@ -661,11 +663,7 @@ export function createCommands(deps: CommandDeps) {
             : item.trust_state === 'rejected'
               ? 'rejected'
               : 'withdrawn';
-          db.prepare(
-            `UPDATE radar_publications
-             SET status = ?, hub_item_revision = ?, updated_at = ?
-             WHERE hub_item_id = ? AND status IN ('candidate', 'accepted', 'rejected')`,
-          ).run(status, item.revision, new Date().toISOString(), item.id);
+          radarPublicationsRepo.updateReviewedPublication(item.id, status, item.revision, new Date().toISOString());
         }
         return { item };
       },
@@ -682,26 +680,6 @@ export function createCommands(deps: CommandDeps) {
     hubContentHash?: string;
     action: 'publish' | 'withdraw';
     item?: RadarInsightItem;
-  };
-
-  type RadarPublicationRow = {
-    id: string;
-    namespace: string;
-    publisher_id: string;
-    insight_id: string;
-    insight_revision: number;
-    action: 'publish' | 'withdraw';
-    operation_key: string;
-    payload_hash: string;
-    hub_content_hash: string | null;
-    hub_item_id: string | null;
-    hub_item_revision: number | null;
-    status: 'candidate' | 'accepted' | 'rejected' | 'withdrawn' | 'failed' | 'stale';
-    hub_withdrawal_status: 'not_requested' | 'applied' | 'stale' | 'not_found';
-    error_code: string | null;
-    error_message: string | null;
-    created_at: string;
-    updated_at: string;
   };
 
   type RadarPublicationResult = {
@@ -788,10 +766,12 @@ export function createCommands(deps: CommandDeps) {
         if (input.action === 'publish' && !input.item) throw new ValidationError('publish requires an item');
         if (input.action === 'withdraw' && input.item) throw new ValidationError('withdraw must not include an item');
 
-        const existing = db.prepare(
-          `SELECT * FROM radar_publications
-           WHERE publisher_id = ? AND insight_id = ? AND insight_revision = ? AND action = ?`,
-        ).get(ctx.client.id, input.insightId, input.revision, input.action) as RadarPublicationRow | undefined;
+        const existing = radarPublicationsRepo.getReceipt({
+          publisherId: ctx.client.id,
+          insightId: input.insightId,
+          revision: input.revision,
+          action: input.action,
+        });
         if (existing) {
           if (existing.payload_hash !== contentHash || (expectedHubContentHash && existing.hub_content_hash !== expectedHubContentHash)) {
             throw new SourceItemConflictError('the same Radar insight revision already has a different publication payload');
@@ -801,32 +781,27 @@ export function createCommands(deps: CommandDeps) {
 
         const publicationId = ulid();
 
-        const head = db.prepare(
-          `SELECT current_revision, state, hub_item_id, hub_item_revision, head_publication_id
-           FROM radar_insight_heads WHERE namespace = ? AND publisher_id = ? AND insight_id = ?`,
-        ).get(ctx.client.namespace, ctx.client.id, input.insightId) as {
-          current_revision: number;
-          state: 'active' | 'withdrawn';
-          hub_item_id: string | null;
-          hub_item_revision: number | null;
-          head_publication_id: string | null;
-        } | undefined;
+        const head = radarPublicationsRepo.getHead(ctx.client.namespace, ctx.client.id, input.insightId);
         if (head && (input.revision < head.current_revision || (input.revision === head.current_revision && head.state === 'withdrawn'))) {
           const staleId = ulid();
           const now = new Date().toISOString();
-          db.prepare(
-            `INSERT INTO radar_publications
-             (id, namespace, publisher_id, insight_id, insight_revision, action, operation_key,
-              payload_hash, hub_content_hash, hub_item_id, hub_item_revision, status,
-              hub_withdrawal_status, error_code, error_message, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'stale', ?, NULL, NULL, ?, ?)`,
-          ).run(
-            staleId, ctx.client.namespace, ctx.client.id, input.insightId, input.revision,
-            input.action, input.operationKey, contentHash, hubContentHash ?? null,
-            head.hub_item_id, head.hub_item_revision,
-            input.action === 'withdraw' ? 'stale' : 'not_requested', now, now,
-          );
-          const row = db.prepare('SELECT * FROM radar_publications WHERE id = ?').get(staleId) as RadarPublicationRow;
+          const row = radarPublicationsRepo.insertReceipt({
+            id: staleId,
+            namespace: ctx.client.namespace,
+            publisherId: ctx.client.id,
+            insightId: input.insightId,
+            revision: input.revision,
+            action: input.action,
+            operationKey: input.operationKey,
+            payloadHash: contentHash,
+            hubContentHash: hubContentHash ?? null,
+            hubItemId: head.hub_item_id,
+            hubItemRevision: head.hub_item_revision,
+            status: 'stale',
+            hubWithdrawalStatus: input.action === 'withdraw' ? 'stale' : 'not_requested',
+            createdAt: now,
+            updatedAt: now,
+          });
           return radarPublicationResult(row, { created: true, changed: false });
         }
 
@@ -865,17 +840,17 @@ export function createCommands(deps: CommandDeps) {
           hubItemId = inserted.item.id;
           hubItemRevision = inserted.item.revision;
           changed = inserted.created;
-          db.prepare(
-            `INSERT INTO radar_insight_heads
-             (namespace, publisher_id, insight_id, current_revision, state, hub_item_id,
-              hub_item_revision, head_publication_id, updated_at)
-             VALUES (?, ?, ?, ?, 'active', ?, ?, ?, ?)
-             ON CONFLICT(namespace, publisher_id, insight_id) DO UPDATE SET
-               current_revision = excluded.current_revision, state = excluded.state,
-               hub_item_id = excluded.hub_item_id, hub_item_revision = excluded.hub_item_revision,
-               head_publication_id = excluded.head_publication_id, updated_at = excluded.updated_at
-             WHERE excluded.current_revision >= radar_insight_heads.current_revision`,
-          ).run(ctx.client.namespace, ctx.client.id, input.insightId, input.revision, hubItemId, hubItemRevision, publicationId, new Date().toISOString());
+          radarPublicationsRepo.upsertHead({
+            namespace: ctx.client.namespace,
+            publisherId: ctx.client.id,
+            insightId: input.insightId,
+            revision: input.revision,
+            state: 'active',
+            hubItemId,
+            hubItemRevision,
+            publicationId,
+            updatedAt: new Date().toISOString(),
+          });
         } else {
           const current = head?.hub_item_id
             ? itemsRepo.get(ctx.access, head.hub_item_id, { allCandidates: true })
@@ -899,32 +874,37 @@ export function createCommands(deps: CommandDeps) {
             hubWithdrawalStatus = 'not_found';
           }
           status = 'withdrawn';
-          db.prepare(
-            `INSERT INTO radar_insight_heads
-             (namespace, publisher_id, insight_id, current_revision, state, hub_item_id,
-              hub_item_revision, head_publication_id, updated_at)
-             VALUES (?, ?, ?, ?, 'withdrawn', ?, ?, ?, ?)
-             ON CONFLICT(namespace, publisher_id, insight_id) DO UPDATE SET
-               current_revision = excluded.current_revision, state = excluded.state,
-               hub_item_id = excluded.hub_item_id, hub_item_revision = excluded.hub_item_revision,
-               head_publication_id = excluded.head_publication_id, updated_at = excluded.updated_at
-             WHERE excluded.current_revision >= radar_insight_heads.current_revision`,
-          ).run(ctx.client.namespace, ctx.client.id, input.insightId, input.revision, hubItemId, hubItemRevision, publicationId, new Date().toISOString());
+          radarPublicationsRepo.upsertHead({
+            namespace: ctx.client.namespace,
+            publisherId: ctx.client.id,
+            insightId: input.insightId,
+            revision: input.revision,
+            state: 'withdrawn',
+            hubItemId,
+            hubItemRevision,
+            publicationId,
+            updatedAt: new Date().toISOString(),
+          });
         }
 
         const now = new Date().toISOString();
-        db.prepare(
-          `INSERT INTO radar_publications
-           (id, namespace, publisher_id, insight_id, insight_revision, action, operation_key,
-            payload_hash, hub_content_hash, hub_item_id, hub_item_revision, status,
-            hub_withdrawal_status, error_code, error_message, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?)`,
-        ).run(
-          publicationId, ctx.client.namespace, ctx.client.id, input.insightId, input.revision,
-          input.action, input.operationKey, contentHash, expectedHubContentHash ?? null,
-          hubItemId, hubItemRevision, status, hubWithdrawalStatus, now, now,
-        );
-        const row = db.prepare('SELECT * FROM radar_publications WHERE id = ?').get(publicationId) as RadarPublicationRow;
+        const row = radarPublicationsRepo.insertReceipt({
+          id: publicationId,
+          namespace: ctx.client.namespace,
+          publisherId: ctx.client.id,
+          insightId: input.insightId,
+          revision: input.revision,
+          action: input.action,
+          operationKey: input.operationKey,
+          payloadHash: contentHash,
+          hubContentHash: expectedHubContentHash ?? null,
+          hubItemId,
+          hubItemRevision,
+          status,
+          hubWithdrawalStatus,
+          createdAt: now,
+          updatedAt: now,
+        });
         return radarPublicationResult(row, { created: true, changed });
       },
     );
@@ -942,24 +922,11 @@ export function createCommands(deps: CommandDeps) {
       if (!ctx.client.isAdmin && opts.publisherId && opts.publisherId !== ctx.client.id) {
         throw new PolicyDeniedError('publication reconciliation is bound to the verified publisher credential');
       }
-      const where: string[] = [];
-      const params: unknown[] = [];
-      if (!ctx.client.isAdmin) {
-        where.push('namespace = ?', 'publisher_id = ?');
-        params.push(ctx.client.namespace, ctx.client.id);
-      } else if (opts.publisherId) {
-        where.push('publisher_id = ?');
-        params.push(opts.publisherId);
-      }
-      if (opts.insightId) {
-        where.push('insight_id = ?');
-        params.push(opts.insightId);
-      }
       const limit = Math.min(1000, Math.max(1, opts.limit ?? 100));
-      const rows = db.prepare(
-        `SELECT * FROM radar_publications ${where.length ? `WHERE ${where.join(' AND ')}` : ''}
-         ORDER BY created_at DESC, id DESC LIMIT ?`,
-      ).all(...params, limit) as RadarPublicationRow[];
+      const scope = ctx.client.isAdmin
+        ? { kind: 'admin' as const, ...(opts.publisherId ? { publisherId: opts.publisherId } : {}) }
+        : { kind: 'publisher' as const, namespace: ctx.client.namespace, publisherId: ctx.client.id };
+      const rows = radarPublicationsRepo.list({ scope, insightId: opts.insightId, limit });
       return {
         protocol: RADAR_PUBLICATION_PROTOCOL,
         publications: rows.map((row) => radarPublicationResult(row, { created: false, changed: false })),

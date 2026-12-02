@@ -1,6 +1,6 @@
 import type { DB } from '../db/connection.js';
 import { ulid } from './ids.js';
-import { buildFtsQuery, makeSnippet, segmentCjk } from './cjk.js';
+import { buildFtsQuery, makeSnippet } from './cjk.js';
 import {
   canonicalEntities,
   canonicalTags,
@@ -13,6 +13,11 @@ import {
   DEFAULT_LOCAL_EMBEDDING,
   type LocalEmbeddingProvider,
 } from './local-embedding.js';
+import {
+  binaryQuantize,
+  createItemRetrievalProjections,
+  type RetrievalProjectionStatus,
+} from './item-retrieval-projections.js';
 import { RevisionConflictError, SourceItemConflictError, ValidationError } from './errors.js';
 import {
   clampSensitivity,
@@ -48,15 +53,6 @@ const RRF_K = 60;
 /** Types whose relevance should NOT decay with age (durable knowledge). */
 const NO_DECAY_TYPES = new Set(['fact', 'state', 'contact', 'preference', 'memory']);
 const DEFAULT_INSIGHT_CONFIDENCE = 0.7;
-
-function binaryQuantize(vector: Float32Array): Buffer {
-  const packed = Buffer.alloc(Math.ceil(vector.length / 8));
-  for (let index = 0; index < vector.length; index += 1) {
-    const byteIndex = index >> 3;
-    if (vector[index]! > 0) packed[byteIndex] = (packed[byteIndex] ?? 0) | (1 << (index & 7));
-  }
-  return packed;
-}
 
 const TYPE_MEMORY_KIND: Readonly<Record<string, MemoryKind | undefined>> = {
   fact: 'fact',
@@ -162,15 +158,7 @@ export interface RetrievalDiagnostics {
   elapsed_ms: number;
 }
 
-export interface RetrievalProjectionStatus {
-  vector_extension_version: string;
-  embedding_model: string;
-  dimensions: number;
-  authoritative_items: number;
-  indexed_items: number;
-  missing_items: number;
-  ready: boolean;
-}
+export type { RetrievalProjectionStatus } from './item-retrieval-projections.js';
 
 export interface CurationSuggestion {
   kind: 'duplicate' | 'conflict' | 'stale' | 'expired_working_state';
@@ -403,7 +391,7 @@ export function createItemsRepo(
     'SELECT * FROM context_items WHERE source = ? AND source_item_id = ?',
   );
   const selectById = db.prepare('SELECT * FROM context_items WHERE id = ? AND deleted = 0');
-  const selectRowid = db.prepare('SELECT rowid FROM context_items WHERE id = ?');
+  const projections = createItemRetrievalProjections(db, embeddingProvider);
   const insertStmt = db.prepare(`
     INSERT INTO context_items (
       id, source, namespace, type, title, content, data, tags, entities, sensitivity,
@@ -421,26 +409,6 @@ export function createItemsRepo(
       last_verified_at = ?, decay_policy = ?, source_uri = ?, claim_key = ?, revision = ?, updated_at = ?
     WHERE id = ?
   `);
-  const ftsInsert = db.prepare('INSERT INTO items_fts (rowid, title, content, tags) VALUES (?, ?, ?, ?)');
-  const ftsDelete = db.prepare('DELETE FROM items_fts WHERE rowid = ?');
-  const facetDelete = db.prepare('DELETE FROM item_tag_index WHERE item_id = ?');
-  const entityDelete = db.prepare('DELETE FROM item_entity_index WHERE item_id = ?');
-  const entityTermDelete = db.prepare('DELETE FROM item_entity_term_index WHERE item_id = ?');
-  const facetInsert = db.prepare('INSERT OR IGNORE INTO item_tag_index (item_id, tag) VALUES (?, ?)');
-  const entityInsert = db.prepare('INSERT OR IGNORE INTO item_entity_index (item_id, entity) VALUES (?, ?)');
-  const entityTermInsert = db.prepare('INSERT OR IGNORE INTO item_entity_term_index (item_id, term) VALUES (?, ?)');
-  const embeddingUpsert = db.prepare(`
-    INSERT INTO item_embeddings (item_id, model, dimensions, content_hash, embedding, binary_embedding, updated_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?)
-    ON CONFLICT(item_id) DO UPDATE SET
-      model = excluded.model,
-      dimensions = excluded.dimensions,
-      content_hash = excluded.content_hash,
-      embedding = excluded.embedding,
-      binary_embedding = excluded.binary_embedding,
-      updated_at = excluded.updated_at
-  `);
-  const embeddingDelete = db.prepare('DELETE FROM item_embeddings WHERE item_id = ?');
   const evidenceInsert = db.prepare('INSERT OR IGNORE INTO insight_evidence (insight_id, evidence_id) VALUES (?, ?)');
   const evidenceClear = db.prepare('DELETE FROM insight_evidence WHERE insight_id = ?');
   const evidenceSelect = db.prepare('SELECT evidence_id FROM insight_evidence WHERE insight_id = ? ORDER BY evidence_id');
@@ -450,54 +418,6 @@ export function createItemsRepo(
   const reviewInsert = db.prepare(
     'INSERT INTO item_reviews (item_id, item_revision, decision, decided_by, decided_at, note) VALUES (?, ?, ?, ?, ?, ?)',
   );
-
-  function indexItem(
-    rowid: number | bigint,
-    item: Pick<ContextItem, 'id' | 'title' | 'content' | 'tags' | 'entities' | 'state_kind'>,
-  ): void {
-    facetDelete.run(item.id);
-    entityDelete.run(item.id);
-    entityTermDelete.run(item.id);
-    // Operational state slots never enter the general read surfaces, so they
-    // are not indexed either.
-    if (item.state_kind === 'operational') {
-      embeddingDelete.run(item.id);
-      return;
-    }
-    const tags = canonicalTags(item.tags);
-    const entities = canonicalEntities(item.entities);
-    for (const tag of tags) facetInsert.run(item.id, tag);
-    for (const entity of entities) {
-      entityInsert.run(item.id, entity);
-      const terms = [entity, ...(entity.match(/[\p{L}\p{N}_-]+/gu) ?? [])];
-      for (const term of new Set(terms)) entityTermInsert.run(item.id, term);
-    }
-    ftsInsert.run(rowid, segmentCjk(item.title), segmentCjk(item.content), segmentCjk(tags.join(' ')));
-    const vector = embeddingProvider.embedItem(item);
-    if (vector.length !== embeddingProvider.dimensions) {
-      throw new Error(
-        `embedding provider ${embeddingProvider.model} returned ${vector.length} dimensions; expected ${embeddingProvider.dimensions}`,
-      );
-    }
-    embeddingUpsert.run(
-      item.id,
-      embeddingProvider.model,
-      embeddingProvider.dimensions,
-      embeddingProvider.contentHash(item),
-      Buffer.from(vector.buffer, vector.byteOffset, vector.byteLength),
-      binaryQuantize(vector),
-      new Date().toISOString(),
-    );
-  }
-
-  function reindexItem(
-    id: string,
-    item: Pick<ContextItem, 'id' | 'title' | 'content' | 'tags' | 'entities' | 'state_kind'>,
-  ): void {
-    const rid = (selectRowid.get(id) as { rowid: number }).rowid;
-    ftsDelete.run(rid);
-    indexItem(rid, item);
-  }
 
   /**
    * Append-only version snapshot, written in the SAME transaction as every
@@ -604,7 +524,7 @@ export function createItemsRepo(
       next.last_verified_at, next.decay_policy, next.source_uri, next.claim_key,
       next.revision, next.updated_at, next.id,
     );
-    reindexItem(next.id, next);
+    projections.reindexItem(next.id, next);
     writeVersion(next, 'update', actor);
     return next;
   }
@@ -699,7 +619,7 @@ export function createItemsRepo(
       evidenceClear.run(existing.id);
       for (const ev of new Set(input.derived_from)) evidenceInsert.run(existing.id, ev);
       const fresh = rowToItem(selectById.get(existing.id) as ItemRow);
-      reindexItem(fresh.id, fresh);
+      projections.reindexItem(fresh.id, fresh);
       writeVersion(fresh, 'revise', writer.clientId);
       fresh.derived_from = derivedFrom(fresh.id);
       return { item: fresh, created: false };
@@ -843,7 +763,7 @@ export function createItemsRepo(
         input.idempotency_key ?? null,
         item.successor_of, item.state_kind, item.state_key, item.schema_id, item.claim_key,
       );
-      indexItem(res.lastInsertRowid, item);
+      projections.indexItem(res.lastInsertRowid, item);
       for (const ev of item.derived_from) evidenceInsert.run(item.id, ev);
       writeVersion(item, 'create', writer.clientId);
       return { item, created: true };
@@ -962,7 +882,7 @@ export function createItemsRepo(
         next.last_verified_at, next.decay_policy, next.source_uri, next.claim_key,
         next.revision, next.updated_at, next.id,
       );
-      reindexItem(id, next);
+      projections.reindexItem(id, next);
       writeVersion(next, 'update', actor);
       return next;
     })();
@@ -1065,11 +985,7 @@ export function createItemsRepo(
         new Date().toISOString(),
         id,
       );
-      const rid = (selectRowid.get(id) as { rowid: number }).rowid;
-      ftsDelete.run(rid);
-      embeddingDelete.run(id);
-      facetDelete.run(id);
-      entityDelete.run(id);
+      projections.removeItem(id);
       const fresh = db.prepare('SELECT * FROM context_items WHERE id = ?').get(id) as ItemRow;
       writeVersion(rowToItem(fresh), 'delete', actor);
       return true;
@@ -1106,7 +1022,7 @@ export function createItemsRepo(
         throw new RevisionConflictError('the item changed concurrently; source withdrawal aborted');
       }
       const fresh = rowToItem(selectById.get(id) as ItemRow);
-      reindexItem(fresh.id, fresh);
+      projections.reindexItem(fresh.id, fresh);
       writeVersion(fresh, 'source_withdraw', actor);
       return { item: fresh, changed: true };
     })();
@@ -1121,11 +1037,7 @@ export function createItemsRepo(
     return db.transaction((): boolean => {
       const row = db.prepare('SELECT * FROM context_items WHERE id = ?').get(id) as ItemRow | undefined;
       if (!row) return false;
-      const rid = (selectRowid.get(id) as { rowid: number }).rowid;
-      ftsDelete.run(rid);
-      embeddingDelete.run(id);
-      facetDelete.run(id);
-      entityDelete.run(id);
+      projections.removeItem(id);
       db.prepare('DELETE FROM insight_evidence WHERE insight_id = ? OR evidence_id = ?').run(id, id);
       db.prepare('DELETE FROM item_versions WHERE item_id = ?').run(id);
       db.prepare('DELETE FROM item_reviews WHERE item_id = ?').run(id);
@@ -2105,64 +2017,11 @@ export function createItemsRepo(
 
   /** Rebuild every retrieval projection from authoritative context_items. */
   function reindex(): { indexed: number; vectorIndexed: number } {
-    return db.transaction((): { indexed: number; vectorIndexed: number } => {
-      db.exec('DELETE FROM items_fts');
-      db.exec('DELETE FROM item_embeddings');
-      db.exec('DELETE FROM item_tag_index');
-      db.exec('DELETE FROM item_entity_index');
-      db.exec('DELETE FROM item_entity_term_index');
-      const rows = db
-        .prepare(
-          `SELECT rowid, id, title, content, tags, entities, state_kind FROM context_items
-           WHERE deleted = 0 AND (state_kind IS NULL OR state_kind != 'operational')`,
-        )
-        .all() as {
-        rowid: number;
-        id: string;
-        title: string;
-        content: string;
-        tags: string;
-        entities: string;
-        state_kind: StateKind | null;
-      }[];
-      for (const r of rows) {
-        indexItem(r.rowid, {
-          ...r,
-          tags: JSON.parse(r.tags) as string[],
-          entities: JSON.parse(r.entities) as string[],
-        });
-      }
-      return { indexed: rows.length, vectorIndexed: rows.length };
-    })();
+    return db.transaction(() => projections.rebuild())();
   }
 
   function retrievalProjectionStatus(): RetrievalProjectionStatus {
-    const authoritative = db
-      .prepare(
-        `SELECT COUNT(*) AS n FROM context_items
-         WHERE deleted = 0 AND (state_kind IS NULL OR state_kind != 'operational')`,
-      )
-      .get() as { n: number };
-    const indexed = db
-      .prepare(
-        `SELECT COUNT(*) AS n
-         FROM item_embeddings e JOIN context_items i ON i.id = e.item_id
-         WHERE i.deleted = 0
-           AND (i.state_kind IS NULL OR i.state_kind != 'operational')
-           AND e.model = ? AND e.dimensions = ? AND e.binary_embedding IS NOT NULL`,
-      )
-      .get(embeddingProvider.model, embeddingProvider.dimensions) as { n: number };
-    const version = db.prepare('SELECT vec_version() AS version').get() as { version: string };
-    const missing = Math.max(0, authoritative.n - indexed.n);
-    return {
-      vector_extension_version: version.version,
-      embedding_model: embeddingProvider.model,
-      dimensions: embeddingProvider.dimensions,
-      authoritative_items: authoritative.n,
-      indexed_items: indexed.n,
-      missing_items: missing,
-      ready: missing === 0,
-    };
+    return projections.status();
   }
 
   return {
