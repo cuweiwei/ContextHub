@@ -31,7 +31,8 @@ ARG CONTEXTHUB_VERSION=unknown
 # keeps their package-manager dependency tree (and its CVEs) out of the final
 # image; dependency installation happens in the build stages above.
 RUN apt-get update \
-  && apt-get install -y --no-install-recommends --only-upgrade libpcre2-8-0 \
+  && apt-get install -y --no-install-recommends --only-upgrade \
+    libpcre2-8-0 libpam-modules libpam-modules-bin libpam-runtime libpam0g libzstd1 zlib1g \
   && rm -rf /var/lib/apt/lists/* \
   && rm -rf /usr/local/lib/node_modules/npm /usr/local/bin/npm /usr/local/bin/npx
 ENV NODE_ENV=production \
