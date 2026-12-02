@@ -1,6 +1,6 @@
 services:
   contexthub:
-    image: ghcr.io/cuweiwei/contexthub@sha256:ba3d3c3cee16bcca6ce25e50f676ea30e070791eb4c2b38c18403a237f0238ab
+    image: ghcr.io/cuweiwei/contexthub@sha256:f4a194789a8c795db04c55bab0ab80940250522b68a18103c351cdb998ecf501
     container_name: contexthub
     restart: unless-stopped
     ports:
@@ -10,8 +10,8 @@ services:
       - "172.17.0.1:18788:8787"
     environment:
       ADMIN_TOKEN: ${ADMIN_TOKEN:?set ADMIN_TOKEN in .env}
-      AIHP_RELEASE_COMMIT: ${AIHP_RELEASE_COMMIT:-}
-      AIHP_IMAGE_DIGEST: ${AIHP_IMAGE_DIGEST:-}
+      AIHP_RELEASE_COMMIT: ${AIHP_RELEASE_COMMIT:-b1457e4b67f8da97f9a30cdde0bcd569dde7eb45}
+      AIHP_IMAGE_DIGEST: ${AIHP_IMAGE_DIGEST:-sha256:f4a194789a8c795db04c55bab0ab80940250522b68a18103c351cdb998ecf501}
       LOG_LEVEL: ${LOG_LEVEL:-info}
       # Keep SQLite's authoritative WAL database on the data volume. This
       # bounded process page cache uses RAM and does not turn the SSD cache

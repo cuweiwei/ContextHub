@@ -41,10 +41,12 @@ describe('release and deployment contracts', () => {
       const compose = fs.readFileSync('compose.prod.yml');
       const composeText = compose.toString('utf8');
       const composeSha256 = createHash('sha256').update(compose).digest('hex');
+      const pinnedDigest = composeText.match(/^\s+image:\s+ghcr\.io\/cuweiwei\/contexthub@sha256:([0-9a-f]{64})$/m)?.[1];
       expect(composeText.match(/@\$\{[A-Z][A-Z0-9_]*(?::[^}]*)?\}/g) ?? []).toEqual([]);
       expect(composeText).toMatch(/image:\s+ghcr\.io\/cuweiwei\/contexthub@sha256:[0-9a-f]{64}/);
-      expect(composeText).toContain('AIHP_RELEASE_COMMIT: ${AIHP_RELEASE_COMMIT:-}');
-      expect(composeText).toContain('AIHP_IMAGE_DIGEST: ${AIHP_IMAGE_DIGEST:-}');
+      expect(composeText).toMatch(/AIHP_RELEASE_COMMIT:\s+\$\{AIHP_RELEASE_COMMIT:-[0-9a-f]{40}\}/);
+      expect(pinnedDigest).toBeDefined();
+      expect(composeText).toContain('AIHP_IMAGE_DIGEST: ${AIHP_IMAGE_DIGEST:-sha256:' + pinnedDigest + '}');
       expect(composeText).toContain('172.17.0.1:18788:8787');
       expect(composeText).not.toContain('0.0.0.0:18788:8787');
       expect(composeText).toMatch(/^    networks:\n      personal-ai-network:\n        aliases:\n          - contexthub$/m);
